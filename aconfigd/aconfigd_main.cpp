@@ -19,6 +19,7 @@
 #include <cutils/sockets.h>
 #include <sys/un.h>
 
+#include "com_android_aconfig_new_storage.h"
 #include "aconfigd.h"
 #include "aconfigd_util.h"
 
@@ -31,6 +32,14 @@ static int aconfigd_init() {
                << init_result.error();
     return 1;
   }
+
+  // TODO: remove this check once b/330134027 is fixed. This is temporary as android
+  // on chrome os vm does not have /metadata partition at the moment.
+  DIR* dir = opendir("/metadata/aconfig");
+  if (!dir) {
+    return {};
+  }
+  closedir(dir);
 
   // clear boot dir to start fresh at each boot
   auto remove_result = RemoveFilesInDir("/metadata/aconfig/boot");
@@ -94,16 +103,30 @@ static int aconfigd_start() {
     }
     auto msg = std::string(buffer, num_bytes);
 
-    auto handle_result = HandleSocketRequest(msg);
-    if (!handle_result.ok()) {
-      LOG(ERROR) << "failed to handle socket request: " << handle_result.error();
+    auto messages = StorageRequestMessages{};
+    if (!messages.ParseFromString(msg)) {
+      LOG(ERROR) << "Could not parse message from aconfig storage init socket";
+      continue;
     }
 
-    auto return_msg =
-        std::string(handle_result.ok() ? "" : handle_result.error().message());
+    auto return_messages = StorageReturnMessages();
+    for (auto& msg : messages.msgs()) {
+      auto* return_msg = return_messages.add_msgs();
+      HandleSocketRequest(msg, *return_msg);
+      if (!return_msg->has_error_message()) {
+        LOG(ERROR) << "failed to handle socket request: " << return_msg->error_message();
+      }
+    }
+
+    auto return_content = std::string();
+    if (!return_messages.SerializeToString(&return_content)) {
+      LOG(ERROR) << "failed to serialize return messages to string";
+      continue;
+    }
+
     auto num = TEMP_FAILURE_RETRY(
-        send(client_fd, return_msg.c_str(), return_msg.size(), 0));
-    if (num != static_cast<long>(return_msg.size())) {
+        send(client_fd, return_content.c_str(), return_content.size(), 0));
+    if (num != static_cast<long>(return_content.size())) {
       PLOG(ERROR) << "failed to send return message";
     }
   }
@@ -113,6 +136,10 @@ static int aconfigd_start() {
 }
 
 int main(int argc, char** argv) {
+  if (!com::android::aconfig_new_storage::enable_aconfig_storage_daemon()) {
+    return 0;
+  }
+
   android::base::InitLogging(argv, &android::base::KernelLogger);
 
   if (argc > 2 || (argc == 2 && strcmp("--initialize", argv[1]) != 0)) {
