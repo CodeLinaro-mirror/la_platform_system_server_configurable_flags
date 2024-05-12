@@ -57,7 +57,7 @@ namespace android {
   }
 
   /// map a storage file
-  base::Result<MappedStorageFile> StorageFiles::MapStorageFile(StorageFileType file_type) {
+  base::Result<MappedStorageFile*> StorageFiles::MapStorageFile(StorageFileType file_type) {
     switch (file_type) {
       case StorageFileType::package_map:
         if (storage_record_.package_map.empty()) {
@@ -77,7 +77,7 @@ namespace android {
   }
 
   /// map a mutable storage file
-  base::Result<MutableMappedStorageFile> StorageFiles::MapMutableStorageFile(
+  base::Result<MutableMappedStorageFile*> StorageFiles::MapMutableStorageFile(
       StorageFileType file_type) {
     switch (file_type) {
       case StorageFileType::flag_val:
@@ -105,7 +105,7 @@ namespace android {
         return base::Error() << "Failed to map package map file for " << container_
                              << ": " << package_map.error();
       }
-      package_map_.reset(new MappedStorageFile(*package_map));
+      package_map_.reset(*package_map);
     }
     return package_map_.get();
   }
@@ -118,7 +118,7 @@ namespace android {
         return base::Error() << "Failed to map flag map file for " << container_
                              << ": " << flag_map.error();
       }
-      flag_map_.reset(new MappedStorageFile(*flag_map));
+      flag_map_.reset(*flag_map);
     }
     return flag_map_.get();
   }
@@ -131,7 +131,7 @@ namespace android {
         return base::Error() << "Failed to map persist flag value file for " << container_
                              << ": " << flag_val.error();
       }
-      persist_flag_val_.reset(new MutableMappedStorageFile(*flag_val));
+      persist_flag_val_.reset(*flag_val);
     }
     return persist_flag_val_.get();
   }
@@ -144,17 +144,58 @@ namespace android {
         return base::Error() << "Failed to map persist flag info file for " << container_
                              << ": " << flag_info.error();
       }
-      persist_flag_info_.reset(new MutableMappedStorageFile(*flag_info));
+      persist_flag_info_.reset(*flag_info);
     }
     return persist_flag_info_.get();
   }
 
+  /// check if flag is read only
+  base::Result<bool> StorageFiles::IsFlagReadOnly(const PackageFlagContext& context) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto flag_info_file = GetPersistFlagInfo();
+    if (!flag_info_file.ok()) {
+      return base::Error() << flag_info_file.error();
+    }
+
+    auto ro_info_file = MappedStorageFile();
+    ro_info_file.file_ptr = (*flag_info_file)->file_ptr;
+    ro_info_file.file_size = (*flag_info_file)->file_size;
+    auto attribute = get_flag_attribute(
+        ro_info_file, context.value_type, context.flag_index);
+
+    if (!attribute.ok()) {
+      return base::Error() << "Failed to get flag attribute";
+    }
+
+    return !(*attribute & FlagInfoBit::IsReadWrite);
+  }
+
+  /// set storage record
+  void StorageFiles::SetStorageRecord(const StorageRecord& record) {
+    storage_record_ = record;
+    package_map_.reset(nullptr);
+    flag_map_.reset(nullptr);
+    persist_flag_val_.reset(nullptr);
+    persist_flag_info_.reset(nullptr);
+  }
+
   /// Find flag value type and global index
-  base::Result<StorageFiles::FlagTypeAndIndex> StorageFiles::GetFlagTypeAndIndex(
+  base::Result<StorageFiles::PackageFlagContext> StorageFiles::GetPackageFlagContext(
       const std::string& package,
       const std::string& flag) {
-    auto result = FlagTypeAndIndex();
+    auto result = PackageFlagContext(package, flag);
 
+    // early return
+    if (package.empty()) {
+      result.package_exists = false;
+      result.flag_exists = false;
+      return result;
+    }
+
+    // find package context
     auto package_map = GetPackageMap();
     if (!package_map.ok()) {
       return base::Error() << package_map.error();
@@ -169,11 +210,19 @@ namespace android {
     if (!package_context->package_exists) {
       result.flag_exists = false;
       return result;
+    } else {
+      result.package_exists = true;
+    }
+
+    // early return
+    if (flag.empty()) {
+      return result;
     }
 
     uint32_t package_id = package_context->package_id;
-    uint32_t package_start_index = package_context->boolean_start_index;
+    uint32_t boolean_flag_start_index = package_context->boolean_start_index;
 
+    // find flag context
     auto flag_map = GetFlagMap();
     if (!flag_map.ok()) {
       return base::Error() << flag_map.error();
@@ -181,8 +230,9 @@ namespace android {
 
     auto flag_context = get_flag_read_context(**flag_map, package_id, flag);
     if (!flag_context.ok()) {
-      return base::Error() << "Failed to get flag context of " << flag
-                           << " in " << container_  << " :" << flag_context.error();
+      return base::Error() << "Failed to get flag context of " << package << "/"
+                           << flag << " in " << container_  << " :"
+                           << flag_context.error();
     }
 
     if (!flag_context->flag_exists) {
@@ -191,8 +241,7 @@ namespace android {
     }
 
     StoredFlagType stored_type = flag_context->flag_type;
-    uint16_t flag_index = flag_context->flag_index;
-
+    uint16_t within_package_flag_index = flag_context->flag_index;
     auto value_type = map_to_flag_value_type(stored_type);
     if (!value_type.ok()) {
       return base::Error() << "Failed to get flag value type :" << value_type.error();
@@ -200,145 +249,36 @@ namespace android {
 
     result.flag_exists = true;
     result.value_type = *value_type;
-    result.flag_index = package_start_index + flag_index;
+    result.flag_index = boolean_flag_start_index + within_package_flag_index;
     return result;
   }
 
   /// check if has package
   base::Result<bool> StorageFiles::HasPackage(const std::string& package) {
-    auto package_map_file = GetPackageMap();
-    if (!package_map_file.ok()) {
-      return base::Error() << package_map_file.error();
+    auto type_and_index = GetPackageFlagContext(package, "");
+    if (!type_and_index.ok()) {
+      return base::Error() << type_and_index.error();
     }
-
-    auto context= get_package_read_context(**package_map_file, package);
-    if (!context.ok()) {
-      return base::Error() << "Failed to get context for package " << package
-                           << " in container " << container_ << ": " << context.error();
-    }
-
-    return context->package_exists;
+    return type_and_index->package_exists;
   }
 
-  /// server flag override, update persistent flag value and info
-  base::Result<void> StorageFiles::UpdatePersistFlag(const std::string& package,
-                                                     const std::string& flag,
-                                                     const std::string& flag_value) {
-
-    // find flag value type and index
-    auto type_and_index = GetFlagTypeAndIndex(package, flag);
+  /// check if has flag
+  base::Result<bool> StorageFiles::HasFlag(const std::string& package,
+                                           const std::string& flag) {
+    auto type_and_index = GetPackageFlagContext(package, flag);
     if (!type_and_index.ok()) {
-      return base::Error() << "Failed to find flag " << flag << ": "
-                           << type_and_index.error();
+      return base::Error() << type_and_index.error();
     }
-    if (!type_and_index->flag_exists) {
-      return base::Error() << "Failed to find flag " << flag;
-    }
-    auto value_type = type_and_index->value_type;
-    auto flag_index = type_and_index->flag_index;
-
-    auto flag_value_file = GetPersistFlagVal();
-    if (!flag_value_file.ok()) {
-      return base::Error() << flag_value_file.error();
-    }
-
-    auto flag_info_file = GetPersistFlagInfo();
-    if (!flag_info_file.ok()) {
-      return base::Error() << flag_info_file.error();
-    }
-
-    auto ro_info_file = MappedStorageFile();
-    ro_info_file.file_ptr = (*flag_info_file)->file_ptr;
-    ro_info_file.file_size = (*flag_info_file)->file_size;
-    auto attribute = get_flag_attribute(ro_info_file, value_type, flag_index);
-    if (!attribute.ok()) {
-      return base::Error() << "Failed to get info of flag " << flag;
-    }
-    if (!(*attribute & FlagInfoBit::IsReadWrite)) {
-      return base::Error() << "Cannot update read only flag " << package
-                           << "/" << flag;
-    }
-
-    switch (value_type) {
-      case FlagValueType::Boolean: {
-        // validate value
-        if (flag_value != "true" && flag_value != "false") {
-          return base::Error() << "Invalid boolean flag value, it should be true|false";
-        }
-
-        // update flag value
-        auto update_result = set_boolean_flag_value(
-            **flag_value_file, flag_index, flag_value == "true");
-        if (!update_result.ok()) {
-          return base::Error() << "Failed to update flag value: " << update_result.error();
-        }
-
-        // update flag info
-        update_result = set_flag_has_server_override(
-            **flag_info_file, value_type, flag_index, true);
-        if (!update_result.ok()) {
-          return base::Error() << "Failed to update flag has server override: "
-                               << update_result.error();
-        }
-        break;
-      }
-      default:
-        return base::Error() << "Unsupported flag value type";
-    }
-
-    return {};
-  }
-
-  /// mark this flag has local override
-  base::Result<void> StorageFiles::MarkHasLocalOverride(const std::string& package,
-                                                        const std::string& flag,
-                                                        bool has_local_override) {
-    // find flag value type and index
-    auto type_and_index = GetFlagTypeAndIndex(package, flag);
-    if (!type_and_index.ok()) {
-      return base::Error() << "Failed to find flag " << flag << ": "
-                           << type_and_index.error();
-    }
-    if (!type_and_index->flag_exists) {
-      return base::Error() << "Failed to find flag " << flag;
-
-    }
-
-    auto value_type = type_and_index->value_type;
-    auto flag_index = type_and_index->flag_index;
-
-    auto flag_info_file = GetPersistFlagInfo();
-    if (!flag_info_file.ok()) {
-      return base::Error() << flag_info_file.error();
-    }
-
-    // update flag info, has local override
-    auto update_result = set_flag_has_local_override(
-        **flag_info_file, value_type, flag_index, has_local_override);
-    if (!update_result.ok()) {
-      return base::Error() << "Failed to update flag has local override: " << update_result.error();
-    }
-
-    return {};
+    return type_and_index->flag_exists;
   }
 
   /// get persistent flag attribute
-  base::Result<uint8_t> StorageFiles::GetPersistFlagAttribute(
-      const std::string& package,
-      const std::string& flag) {
-    // find flag value type and index
-    auto type_and_index = GetFlagTypeAndIndex(package, flag);
-    if (!type_and_index.ok()) {
-      return base::Error() << "Failed to find flag " << flag << ": "
-                           << type_and_index.error();
+  base::Result<uint8_t> StorageFiles::GetFlagAttribute(
+      const PackageFlagContext& context) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
     }
-    if (!type_and_index->flag_exists) {
-      return base::Error() << "Failed to find flag " << flag;
-    }
-    auto value_type = type_and_index->value_type;
-    auto flag_index = type_and_index->flag_index;
 
-    // get flag attribute
     auto flag_info_file = GetPersistFlagInfo();
     if (!flag_info_file.ok()) {
       return base::Error() << flag_info_file.error();
@@ -348,7 +288,7 @@ namespace android {
     ro_info_file.file_ptr = (*flag_info_file)->file_ptr;
     ro_info_file.file_size = (*flag_info_file)->file_size;
 
-    auto attribute = get_flag_attribute(ro_info_file, value_type, flag_index);
+    auto attribute = get_flag_attribute(ro_info_file, context.value_type, context.flag_index);
     if (!attribute.ok()) {
       return base::Error() << "Failed to get flag info: " << attribute.error();
     }
@@ -356,58 +296,88 @@ namespace android {
     return *attribute;
   }
 
-  /// get persistent flag value and attribute
-  base::Result<std::pair<std::string, uint8_t>> StorageFiles::GetPersistFlagValueAndAttribute(
-      const std::string& package,
-      const std::string& flag) {
-
-    // find flag value type and index
-    auto type_and_index = GetFlagTypeAndIndex(package, flag);
-    if (!type_and_index.ok()) {
-      return base::Error() << "Failed to find flag " << flag << ": "
-                           << type_and_index.error();
+  /// get server or default flag value
+  base::Result<std::string> StorageFiles::GetServerFlagValue(
+      const PackageFlagContext& context) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
     }
-    if (!type_and_index->flag_exists) {
-      return base::Error() << "Failed to find flag " << flag;
-    }
-    auto value_type = type_and_index->value_type;
-    auto flag_index = type_and_index->flag_index;
 
     auto flag_value_file = GetPersistFlagVal();
     if (!flag_value_file.ok()) {
       return base::Error() << flag_value_file.error();
     }
 
-    auto flag_info_file = GetPersistFlagInfo();
-    if (!flag_info_file.ok()) {
-      return base::Error() << flag_info_file.error();
-    }
-
-    // return value
-    auto flag_value = std::string();
-    uint8_t flag_attribute = 0;
-
-    switch (value_type) {
+    switch (context.value_type) {
       case FlagValueType::Boolean: {
-        // get flag value
         auto ro_value_file = MappedStorageFile();
         ro_value_file.file_ptr = (*flag_value_file)->file_ptr;
         ro_value_file.file_size = (*flag_value_file)->file_size;
-        auto value = get_boolean_flag_value(ro_value_file, flag_index);
+        auto value = get_boolean_flag_value(ro_value_file, context.flag_index);
         if (!value.ok()) {
           return base::Error() << "Failed to get flag value: " << value.error();
         }
-        flag_value = *value ? "true" : "false";
+        return *value ? "true" : "false";
+        break;
+      }
+      default:
+        return base::Error() << "Unsupported flag value type";
+    }
 
-        // get flag attribute
-        auto ro_info_file = MappedStorageFile();
-        ro_info_file.file_ptr = (*flag_info_file)->file_ptr;
-        ro_info_file.file_size = (*flag_info_file)->file_size;
-        auto attribute = get_flag_attribute(ro_info_file, value_type, flag_index);
-        if (!attribute.ok()) {
-          return base::Error() << "Failed to get flag info: " << attribute.error();
+    return base::Error() << "Failed to find flag in value file";
+  }
+
+  /// get local flag value, will error if local flag value does not exist
+  base::Result<std::string> StorageFiles::GetLocalFlagValue(
+      const PackageFlagContext& context) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto pb_file = storage_record_.local_overrides;
+    auto pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+    if (!pb.ok()) {
+      return Error() << "Failed to read pb from " << pb_file << ": " << pb.error();
+    }
+
+    for (auto& entry : pb->overrides()) {
+      if (context.package == entry.package_name()
+          && context.flag == entry.flag_name()) {
+        return entry.flag_value();
+      }
+    }
+
+    return base::Error() << "Failed to find flag local override value";
+  }
+
+  /// server flag override, update persistent flag value
+  base::Result<void> StorageFiles::SetServerFlagValue(const PackageFlagContext& context,
+                                                      const std::string& flag_value) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto readonly = IsFlagReadOnly(context);
+    RETURN_IF_ERROR(readonly, "Failed to check if flag is readonly");
+    if (*readonly) {
+      return base::Error() << "Cannot update read only flag";
+    }
+
+    auto flag_value_file = GetPersistFlagVal();
+    RETURN_IF_ERROR(flag_value_file, "Cannot get persist flag value file");
+
+    switch (context.value_type) {
+      case FlagValueType::Boolean: {
+        if (flag_value != "true" && flag_value != "false") {
+          return base::Error() << "Invalid boolean flag value, it should be true|false";
         }
-        flag_attribute = *attribute;
+
+        auto update = set_boolean_flag_value(
+            **flag_value_file, context.flag_index, flag_value == "true");
+        RETURN_IF_ERROR(update, "Failed to update flag value");
+
+        update = SetHasServerOverride(context, true);
+        RETURN_IF_ERROR(update, "Failed to set flag has server override");
 
         break;
       }
@@ -415,36 +385,196 @@ namespace android {
         return base::Error() << "Unsupported flag value type";
     }
 
-    return std::make_pair(flag_value, flag_attribute);
+    return {};
+  }
+
+  /// local flag override, update local flag override pb filee
+  base::Result<void> StorageFiles::SetLocalFlagValue(const PackageFlagContext& context,
+                                                     const std::string& flag_value) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto readonly = IsFlagReadOnly(context);
+    RETURN_IF_ERROR(readonly, "Failed to check if flag is readonly")
+    if (*readonly) {
+      return base::Error() << "Cannot update read only flag";
+    }
+
+    auto pb_file = storage_record_.local_overrides;
+    auto pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+    if (!pb.ok()) {
+      return Error() << "Failed to read pb from " << pb_file << ": " << pb.error();
+    }
+
+    bool exist = false;
+    for (auto& entry : *(pb->mutable_overrides())) {
+      if (entry.package_name() == context.package
+          && entry.flag_name() == context.flag) {
+        if (entry.flag_value() == flag_value) {
+          return {};
+        }
+        exist = true;
+        entry.set_flag_value(flag_value);
+        break;
+      }
+    }
+
+    if (!exist) {
+      auto new_override = pb->add_overrides();
+      new_override->set_package_name(context.package);
+      new_override->set_flag_name(context.flag);
+      new_override->set_flag_value(flag_value);
+    }
+
+    auto write = WritePbToFile<LocalFlagOverrides>(*pb, pb_file);
+    if (!write.ok()) {
+      return Error() << "Failed to write pb to " << pb_file << ": " << write.error();
+    }
+
+    auto update = SetHasLocalOverride(context, true);
+    RETURN_IF_ERROR(update, "Failed to set flag has local override");
+
+    return {};
+  }
+
+  /// set has server override in flag info
+  base::Result<void> StorageFiles::SetHasServerOverride(const PackageFlagContext& context,
+                                                        bool has_server_override) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto flag_info_file = GetPersistFlagInfo();
+    if (!flag_info_file.ok()) {
+      return base::Error() << flag_info_file.error();
+    }
+
+    auto update_result = set_flag_has_server_override(
+        **flag_info_file, context.value_type, context.flag_index, has_server_override);
+    if (!update_result.ok()) {
+      return base::Error() << "Failed to update flag has server override: "
+                           << update_result.error();
+    }
+
+    return {};
+  }
+
+  /// set has local override in flag info
+  base::Result<void> StorageFiles::SetHasLocalOverride(const PackageFlagContext& context,
+                                                       bool has_local_override) {
+    if (!context.flag_exists) {
+      return base::Error() << "Flag does not exist";
+    }
+
+    auto flag_info_file = GetPersistFlagInfo();
+    if (!flag_info_file.ok()) {
+      return base::Error() << flag_info_file.error();
+    }
+
+    auto update_result = set_flag_has_local_override(
+        **flag_info_file, context.value_type, context.flag_index, has_local_override);
+    if (!update_result.ok()) {
+      return base::Error() << "Failed to update flag has local override: "
+                           << update_result.error();
+    }
+
+    return {};
+  }
+
+  /// remove a single flag local override, return if removed
+  base::Result<bool> StorageFiles::RemoveLocalFlagValue(
+      const PackageFlagContext& context) {
+
+    auto pb_file = storage_record_.local_overrides;
+    auto pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+    if (!pb.ok()) {
+      return Error() << "Failed to read pb from " << pb_file << ": " << pb.error();
+    }
+
+    auto remaining_overrides = LocalFlagOverrides();
+    for (auto entry : pb->overrides()) {
+      if (entry.package_name() == context.package
+          && entry.flag_name() == context.flag) {
+        continue;
+      }
+      auto kept_override = remaining_overrides.add_overrides();
+      kept_override->set_package_name(entry.package_name());
+      kept_override->set_flag_name(entry.flag_name());
+      kept_override->set_flag_value(entry.flag_value());
+    }
+
+    if (remaining_overrides.overrides_size() != pb->overrides_size()) {
+      auto result = WritePbToFile<LocalFlagOverrides>(remaining_overrides, pb_file);
+      if (!result.ok()) {
+        return base::Error() << result.error();
+      }
+
+      auto update = SetHasLocalOverride(context, false);
+      RETURN_IF_ERROR(update, "Failed to unset flag has local override");
+
+      return true;
+    } else {
+      return false;
+    }
+  }
+
+  /// remove all local overrides
+  base::Result<void> StorageFiles::RemoveAllLocalFlagValue() {
+    auto pb_file = storage_record_.local_overrides;
+    auto overrides_pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+    RETURN_IF_ERROR(overrides_pb, "Failed to read local overrides");
+
+    for (auto& entry : overrides_pb->overrides()) {
+      auto context = GetPackageFlagContext(entry.package_name(), entry.flag_name());
+      RETURN_IF_ERROR(context, "Failed to find package flag context for flag "
+                      + entry.package_name() + "/" + entry.flag_name());
+
+      auto update = SetHasLocalOverride(*context, false);
+      RETURN_IF_ERROR(update, "Failed to unset flag has local override");
+    }
+
+    if (overrides_pb->overrides_size()) {
+      auto result = WritePbToFile<LocalFlagOverrides>(
+          LocalFlagOverrides(), pb_file);
+      RETURN_IF_ERROR(result, "Failed to flush local overrides pb file");
+    }
+
+    return {};
   }
 
   /// apply local update to boot flag value copy
-  base::Result<LocalFlagOverrides> StorageFiles::ApplyLocalOverride(
-      const std::string& flag_value_file,
-      const LocalFlagOverrides& local_overrides) {
-    auto applied_overrides = LocalFlagOverrides();
-    auto mutable_flag_value_file = map_mutable_storage_file(flag_value_file);
-    if (!mutable_flag_value_file.ok()) {
+  base::Result<void> StorageFiles::ApplyLocalOverride(
+      const std::string& flag_value_file) {
+    auto mutable_flag_value_file_result = map_mutable_storage_file(flag_value_file);
+    if (!mutable_flag_value_file_result.ok()) {
       return base::Error() << "Failed to map flag value file for local override: "
-                           << mutable_flag_value_file.error();
+                           << mutable_flag_value_file_result.error();
+    }
+    auto mutable_flag_value_file = std::unique_ptr<MutableMappedStorageFile>(
+        *mutable_flag_value_file_result);
+
+    auto pb_file = storage_record_.local_overrides;
+    auto pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+    if (!pb.ok()) {
+      return Error() << "Failed to read pb from " << pb_file << ": " << pb.error();
     }
 
-    for (auto& entry : local_overrides.overrides()) {
+    auto applied_overrides = LocalFlagOverrides();
+    for (auto& entry : pb->overrides()) {
 
       // find flag value type and index
-      auto type_and_index = GetFlagTypeAndIndex(entry.package_name(), entry.flag_name());
-      if (!type_and_index.ok()) {
-        return base::Error() << "Failed to find flag: " << type_and_index.error();
+      auto context = GetPackageFlagContext(entry.package_name(), entry.flag_name());
+      if (!context.ok()) {
+        return base::Error() << "Failed to find flag: " << context.error();
       }
-      if (!type_and_index->flag_exists) {
+
+      if (!context->flag_exists) {
         continue;
       }
 
-      auto value_type = type_and_index->value_type;
-      auto flag_index = type_and_index->flag_index;
-
       // apply a local override
-      switch (value_type) {
+      switch (context->value_type) {
         case FlagValueType::Boolean: {
           // validate value
           if (entry.flag_value() != "true" && entry.flag_value() != "false") {
@@ -453,7 +583,7 @@ namespace android {
 
           // update flag value
           auto update_result = set_boolean_flag_value(
-              *mutable_flag_value_file, flag_index, entry.flag_value() == "true");
+              *mutable_flag_value_file, context->flag_index, entry.flag_value() == "true");
           if (!update_result.ok()) {
             return base::Error() << "Failed to update flag value: " << update_result.error();
           }
@@ -471,7 +601,42 @@ namespace android {
       new_applied->set_flag_value(entry.flag_value());
     }
 
-    return applied_overrides;
+    if (pb->overrides_size() != applied_overrides.overrides_size()) {
+      auto result = WritePbToFile<LocalFlagOverrides>(applied_overrides, pb_file);
+      if (!result.ok()) {
+        return base::Error() << result.error();
+      }
+    }
+
+    return {};
+  }
+
+  /// get all current server override
+  base::Result<std::vector<FlagValueAndInfoSummary>>
+      StorageFiles::GetAllServerOverrides() {
+    auto listed_flags = list_flags_with_info(storage_record_.package_map,
+                                             storage_record_.flag_map,
+                                             storage_record_.flag_val,
+                                             storage_record_.flag_info);
+    RETURN_IF_ERROR(
+        listed_flags, "Failed to list all flags for " + storage_record_.container);
+
+    auto server_updated_flags = std::vector<FlagValueAndInfoSummary>();
+    for (const auto& flag : *listed_flags) {
+      if (flag.has_server_override) {
+        server_updated_flags.push_back(flag);
+      }
+    }
+
+    return server_updated_flags;
+  }
+
+  /// reset mapped files
+  void StorageFiles::resetMappedFiles() {
+    package_map_.reset(nullptr);
+    flag_map_.reset(nullptr);
+    persist_flag_val_.reset(nullptr);
+    persist_flag_info_.reset(nullptr);
   }
 
   } // namespace aconfigd
