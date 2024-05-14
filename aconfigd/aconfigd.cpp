@@ -16,126 +16,90 @@
 
 #include <string>
 #include <unordered_map>
-
 #include <dirent.h>
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
-#include <cutils/sockets.h>
-
-#include <aconfig_storage/aconfig_storage_read_api.hpp>
-#include <aconfig_storage/aconfig_storage_write_api.hpp>
 #include <protos/aconfig_storage_metadata.pb.h>
 
+#include "storage_files_manager.h"
+#include "storage_files.h"
 #include "aconfigd_util.h"
 #include "aconfigd.h"
 
 using storage_records_pb = android::aconfig_storage_metadata::storage_files;
 using storage_record_pb = android::aconfig_storage_metadata::storage_file_info;
 using namespace android::base;
+using namespace aconfig_storage;
 
 namespace android {
 namespace aconfigd {
 
-/// Persistent storage records pb file full path
-static constexpr char kPersistentStorageRecordsFileName[] =
-    "/metadata/aconfig/persistent_storage_file_records.pb";
-
-/// Persistent storage records pb file full path
-static constexpr char kAvailableStorageRecordsFileName[] =
-    "/metadata/aconfig/boot/available_storage_file_records.pb";
-
-/// In memory data structure for storage file locations for each container
-struct StorageRecord {
-  int version;
-  std::string container;
-  std::string package_map;
-  std::string flag_map;
-  std::string flag_val;
-  std::string flag_info;
-  int timestamp;
-
-  StorageRecord() = default;
-
-  StorageRecord(storage_record_pb const& entry)
-      : version(entry.version())
-      , container(entry.container())
-      , package_map(entry.package_map())
-      , flag_map(entry.flag_map())
-      , flag_val(entry.flag_val())
-      , flag_info(entry.flag_info())
-      , timestamp(entry.timestamp())
-  {}
-};
-
-/// A map from container name to the respective storage file locations
-using StorageRecords = std::unordered_map<std::string, StorageRecord>;
-
-/// In memory storage file records. Parsed from the pb.
-static StorageRecords persist_storage_records;
-
-/// In memory cache for package to container mapping
-static std::unordered_map<std::string, std::string> container_map;
+/// Mapped files manager
+static StorageFilesManager storage_files_manager;
 
 namespace {
 
-/// Read persistent aconfig storage records pb file
-Result<storage_records_pb> ReadStorageRecordsPb(const std::string& pb_file) {
-  auto records = storage_records_pb();
-  if (FileExists(pb_file)) {
-    auto content = std::string();
-    if (!ReadFileToString(pb_file, &content)) {
-      return ErrnoError() << "ReadFileToString failed";
-    }
-
-    if (!records.ParseFromString(content)) {
-      return ErrnoError() << "Unable to parse storage records protobuf";
-    }
+/// Write in memory aconfig storage records to the persistent pb file
+Result<void> WritePersistentStorageRecordsToFile() {
+  auto records_pb = aconfig_storage_metadata::storage_files();
+  for (auto const& record : storage_files_manager.GetAllStorageRecords()) {
+    auto* record_pb = records_pb.add_files();
+    record_pb->set_version(record->version);
+    record_pb->set_container(record->container);
+    record_pb->set_package_map(record->package_map);
+    record_pb->set_flag_map(record->flag_map);
+    record_pb->set_flag_val(record->flag_val);
+    record_pb->set_flag_info(record->flag_info);
+    record_pb->set_local_overrides(record->local_overrides);
+    record_pb->set_timestamp(record->timestamp);
   }
-  return records;
+  return WritePbToFile<storage_records_pb>(records_pb, kPersistentStorageRecordsFileName);
 }
 
-/// Write aconfig storage records protobuf to file
-Result<void> WriteStorageRecordsPbToFile(const storage_records_pb& records_pb,
-                                         const std::string& file_name) {
-  auto content = std::string();
-  if (!records_pb.SerializeToString(&content)) {
-    return ErrnoError() << "Unable to serialize storage records protobuf";
+Result<void> ApplyLocalOverridesToBootCopy(const std::string& container,
+                                           const std::string& flag_value_file) {
+  auto storage_files = storage_files_manager.GetStorageFiles(container);
+  if (!storage_files.ok()) {
+    return Error() << storage_files.error();
   }
 
-  if (!WriteStringToFile(content, file_name)) {
-    return ErrnoError() << "WriteStringToFile failed";
+  const auto& override_file = (**storage_files).GetStorageRecord().local_overrides;
+  auto overrides_pb = ReadPbFromFile<LocalFlagOverrides>(override_file);
+  if (!overrides_pb.ok()) {
+    return Error() << "Unable to read local overrides pb: " << overrides_pb.error();
   }
 
-  if (chmod(file_name.c_str(), 0644) == -1) {
-    return ErrnoError() << "chmod failed";
+  // change boot flag value file to 0644 to allow write
+  if (chmod(flag_value_file.c_str(), 0644) == -1) {
+    return base::ErrnoError() << "chmod() failed";
   };
+
+  auto applied_pb = (**storage_files).ApplyLocalOverride(flag_value_file, *overrides_pb);
+  if (!applied_pb.ok()) {
+    return base::Error() << "Failed to apply local override: " << applied_pb.error();
+  }
+
+  // change boot flag value file back to 0444
+  if (chmod(flag_value_file.c_str(), 0444) == -1) {
+    return base::ErrnoError() << "chmod() failed";
+  };
+
+  if (overrides_pb->overrides_size() != applied_pb->overrides_size()) {
+    auto result = WritePbToFile<LocalFlagOverrides>(*applied_pb, override_file);
+    if (!result.ok()) {
+      return base::Error() << result.error();
+    }
+  }
 
   return {};
 }
 
-/// Write in memory aconfig storage records to the persistent pb file
-Result<void> WritePersistentStorageRecordsToFile() {
-  auto records_pb = storage_records_pb();
-  for (auto const& [container, entry] : persist_storage_records) {
-    auto* record_pb = records_pb.add_files();
-    record_pb->set_version(entry.version);
-    record_pb->set_container(entry.container);
-    record_pb->set_package_map(entry.package_map);
-    record_pb->set_flag_map(entry.flag_map);
-    record_pb->set_flag_val(entry.flag_val);
-    record_pb->set_flag_info(entry.flag_info);
-    record_pb->set_timestamp(entry.timestamp);
-  }
-
-  return WriteStorageRecordsPbToFile(records_pb, kPersistentStorageRecordsFileName);
-}
 
 /// Create boot flag value copy for a container
 Result<void> CreateBootSnapshotForContainer(const std::string& container) {
-  // check existence persistent storage copy
-  if (!persist_storage_records.count(container)) {
-    return Error() << "Missing persistent storage records for " << container;
+  if (!storage_files_manager.HasContainer(container)) {
+    return Error() << "Cannot create boot copy without persist copy for " << container;
   }
 
   // create boot copy
@@ -149,7 +113,7 @@ Result<void> CreateBootSnapshotForContainer(const std::string& container) {
   // file boot copy is created, then an updated container is mounted along side existing
   // container. In this case, we should update the persistent storage file copy. But
   // never touch the current boot copy.
-  if (FileExists(dst_value_file) || FileExists(dst_info_file)) {
+  if (FileExists(dst_value_file) && FileExists(dst_info_file)) {
     return {};
   }
 
@@ -159,6 +123,11 @@ Result<void> CreateBootSnapshotForContainer(const std::string& container) {
                    << copy_result.error();
   }
 
+  auto apply_result = ApplyLocalOverridesToBootCopy(container, dst_value_file);
+  if (!apply_result.ok()) {
+    return Error() << "Failed to apply local overrides: " << apply_result.error();
+  }
+
   copy_result = CopyFile(src_info_file, dst_info_file, 0444);
   if (!copy_result.ok()) {
     return Error() << "CopyFile failed for " << src_info_file << " :"
@@ -166,23 +135,28 @@ Result<void> CreateBootSnapshotForContainer(const std::string& container) {
   }
 
   // update available storage records pb
-  auto const& entry = persist_storage_records[container];
-  auto records_pb = ReadStorageRecordsPb(kAvailableStorageRecordsFileName);
+  auto storage_files = storage_files_manager.GetStorageFiles(container);
+  if (!storage_files.ok()) {
+    return Error() << storage_files.error();
+  }
+  const auto& record = (**storage_files).GetStorageRecord();
+
+  auto records_pb = ReadPbFromFile<storage_records_pb>(kAvailableStorageRecordsFileName);
   if (!records_pb.ok()) {
     return Error() << "Unable to read available storage records: "
                    << records_pb.error();
   }
 
   auto* record_pb = records_pb->add_files();
-  record_pb->set_version(entry.version);
-  record_pb->set_container(entry.container);
-  record_pb->set_package_map(entry.package_map);
-  record_pb->set_flag_map(entry.flag_map);
+  record_pb->set_version(record.version);
+  record_pb->set_container(record.container);
+  record_pb->set_package_map(record.package_map);
+  record_pb->set_flag_map(record.flag_map);
   record_pb->set_flag_val(dst_value_file);
   record_pb->set_flag_info(dst_info_file);
-  record_pb->set_timestamp(entry.timestamp);
+  record_pb->set_timestamp(record.timestamp);
 
-  auto write_result =  WriteStorageRecordsPbToFile(
+  auto write_result =  WritePbToFile<storage_records_pb>(
       *records_pb, kAvailableStorageRecordsFileName);
   if (!write_result.ok()) {
     return Error() << "Failed to write available storage records: "
@@ -192,11 +166,11 @@ Result<void> CreateBootSnapshotForContainer(const std::string& container) {
   return {};
 }
 
-/// Handle container update, returns if container has been updated
-Result<bool> HandleContainerUpdate(const std::string& container,
-                                   const std::string& package_file,
-                                   const std::string& flag_file,
-                                   const std::string& value_file) {
+/// Add a container storage if not existed, otherwise update if needed
+Result<bool> AddOrUpdateStorageForContainer(const std::string& container,
+                                            const std::string& package_file,
+                                            const std::string& flag_file,
+                                            const std::string& value_file) {
   auto timestamp = GetFileTimeStamp(value_file);
   if (!timestamp.ok()) {
     return Error() << "Failed to get timestamp of " << value_file
@@ -205,39 +179,61 @@ Result<bool> HandleContainerUpdate(const std::string& container,
 
   // the storage record of a container needs to be updated if this is the first time
   // we encountered this container or the container has been updated.
-  auto it = persist_storage_records.find(container);
-  if (it == persist_storage_records.end() || it->second.timestamp != *timestamp) {
+  bool new_container = !storage_files_manager.HasContainer(container);
+  bool update_existing_container = false;
+  if (!new_container) {
+    auto storage_files = storage_files_manager.GetStorageFiles(container);
+    if (!storage_files.ok()) {
+      return Error() << storage_files.error();
+    }
+    if ((**storage_files).GetStorageRecord().timestamp != *timestamp) {
+      update_existing_container = true;
+    }
+  }
+
+  if (new_container || update_existing_container) {
     // copy flag value file
-    auto target_value_file = std::string("/metadata/aconfig/flags/") + container + ".val";
+    auto flags_dir = std::string("/metadata/aconfig/flags/");
+    auto target_value_file = flags_dir + container + ".val";
     auto copy_result = CopyFile(value_file, target_value_file, 0644);
     if (!copy_result.ok()) {
       return Error() << "CopyFile failed for " << value_file << " :"
                      << copy_result.error();
     }
 
-    auto version_result = aconfig_storage::get_storage_file_version(value_file);
-    if (!version_result.ok()) {
-      return Error() << "Failed to get storage version: " << version_result.error();
+    auto version = get_storage_file_version(value_file);
+    if (!version.ok()) {
+      return Error() << "Failed to get storage version: " << version.error();
     }
 
     // create flag info file
     auto flag_info_file = std::string("/metadata/aconfig/flags/") + container + ".info";
-    auto create_result = aconfig_storage::create_flag_info(
-        package_file, flag_file, flag_info_file);
+    auto create_result = create_flag_info(package_file, flag_file, flag_info_file);
     if (!create_result.ok()) {
       return Error() << "Failed to create flag info file for container " << container
                      << ": " << create_result.error();
     }
 
     // add to in memory storage file records
-    auto& record = persist_storage_records[container];
-    record.version = *version_result;
+    auto record = StorageRecord();
+    record.version = *version;
     record.container = container;
     record.package_map = package_file;
     record.flag_map = flag_file;
     record.flag_val = target_value_file;
     record.flag_info = flag_info_file;
+    record.local_overrides = flags_dir + container + "_local_overrides.pb";
     record.timestamp = *timestamp;
+
+    if (new_container) {
+      storage_files_manager.AddStorageFiles(container, record);
+    } else {
+      auto storage_files = storage_files_manager.GetStorageFiles(container);
+      if (!storage_files.ok()) {
+        return Error() << storage_files.error();
+      }
+      (**storage_files).SetStorageRecord(record);
+    }
 
     // write to persistent storage records file
     auto write_result = WritePersistentStorageRecordsToFile();
@@ -252,191 +248,301 @@ Result<bool> HandleContainerUpdate(const std::string& container,
   return false;
 }
 
-/// Find the container name given flag package name
-Result<std::string> FindContainer(const std::string& package) {
-  if (container_map.count(package)) {
-    return container_map[package];
+/// Handle new storage request
+void HandleNewStorage(const StorageRequestMessage::NewStorageMessage& msg,
+                      StorageReturnMessage& return_msg) {
+  auto updated = AddOrUpdateStorageForContainer(
+      msg.container(), msg.package_map(), msg.flag_map(), msg.flag_value());
+  if (!updated.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = "Failed to add or update container " + msg.container()
+              + ": " + updated.error().message();
+    return;
   }
 
-  auto records_pb = ReadStorageRecordsPb(kAvailableStorageRecordsFileName);
-  if (!records_pb.ok()) {
-    return Error() << "Unable to read available storage records: "
-                   << records_pb.error();
+  auto copy = CreateBootSnapshotForContainer(msg.container());
+  if (!copy.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = "Failed to make a boot copy for " + msg.container()
+              + ": " + copy.error().message();
+    return;
   }
 
-  for (auto& entry : records_pb->files()) {
-    auto mapped_file = aconfig_storage::get_mapped_file(
-        entry.container(), aconfig_storage::StorageFileType::package_map);
-    if (!mapped_file.ok()) {
-      return Error() << "Failed to map file for container " << entry.container()
-                     << ": " << mapped_file.error();
-    }
-
-    auto offset = aconfig_storage::get_package_read_context(*mapped_file, package);
-    if (!offset.ok()) {
-      return Error() << "Failed to get offset for package " << package
-                     << " from package map of " << entry.container() << " :"
-                     << offset.error();
-    }
-
-    if (offset->package_exists) {
-      container_map[package] = entry.container();
-      return entry.container();
-    }
-  }
-
-  return Error() << "package not found";
+  return_msg.mutable_new_storage_message();
 }
 
-/// Find boolean flag offset in flag value file
-Result<uint32_t> FindBooleanFlagOffset(const std::string& container,
-                                       const std::string& package,
-                                       const std::string& flag) {
-
-  auto package_map = aconfig_storage::get_mapped_file(
-      container, aconfig_storage::StorageFileType::package_map);
-  if (!package_map.ok()) {
-    return Error() << "Failed to map package map file for " << container
-                   << ": " << package_map.error();
+/// Handle a local flag override request
+Result<void> HandleLocalFlagOverride(const std::string& package,
+                                     const std::string& flag,
+                                     const std::string& flag_value) {
+  auto container = storage_files_manager.GetContainer(package);
+  if (!container.ok()) {
+    return Error() << "Failed to find package " << package << ": "
+                     << container.error();
   }
 
-  auto package_context = aconfig_storage::get_package_read_context(*package_map, package);
-  if (!package_context.ok()) {
-    return Error() << "Failed to get package offset of " << package
-                   << " in " << container  << " :" << package_context.error();
+  // check if flag is overridable
+  auto storage_files = storage_files_manager.GetStorageFiles(*container);
+  if (!storage_files.ok()) {
+    return Error() << storage_files.error();
   }
 
-  if (!package_context->package_exists) {
-    return Error() << package << " is not found in " << container;
+  auto attribute = (**storage_files).GetPersistFlagAttribute(package, flag);
+  if (!attribute.ok()) {
+    return Error() << "Failed to get flag attribute for " << package << "/" << flag;
   }
 
-  uint32_t package_id = package_context->package_id;
-  uint32_t package_start_index = package_context->boolean_start_index;
-
-  auto flag_map = aconfig_storage::get_mapped_file(
-      container, aconfig_storage::StorageFileType::flag_map);
-  if (!flag_map.ok()) {
-    return Error() << "Failed to map flag map file for " << container
-                   << ": " << flag_map.error();
+  if (!(*attribute & FlagInfoBit::IsReadWrite)) {
+    return base::Error() << "Cannot update read only flag " << package << "/" << flag;
   }
 
-  auto flag_context = aconfig_storage::get_flag_read_context(*flag_map, package_id, flag);
-  if (!flag_context.ok()) {
-    return Error() << "Failed to get flag offset of " << flag
-                   << " in " << container  << " :" << flag_context.error();
+  auto pb_file = (**storage_files).GetStorageRecord().local_overrides;
+  auto pb = ReadPbFromFile<LocalFlagOverrides>(pb_file);
+  if (!pb.ok()) {
+    return Error() << "Failed to read pb from " << pb_file << ": " << pb.error();
   }
 
-  if (!flag_context->flag_exists) {
-    return Error() << flag << " is not found in " << container;
+  bool exist = false;
+  for (auto& entry : *(pb->mutable_overrides())) {
+    if (entry.package_name() == package && entry.flag_name() == flag) {
+      if (entry.flag_value() == flag_value) {
+        return {};
+      }
+      exist = true;
+      entry.set_flag_value(flag_value);
+      break;
+    }
   }
 
-  return package_start_index + flag_context->flag_index;
-}
+  if (!exist) {
+    // add a new override entry to pb
+    auto new_override = pb->add_overrides();
+    new_override->set_package_name(package);
+    new_override->set_flag_name(flag);
+    new_override->set_flag_value(flag_value);
 
-/// Add a new storage
-Result<void> AddNewStorage(const std::string& container,
-                           const std::string& package_map,
-                           const std::string& flag_map,
-                           const std::string& flag_val) {
-  auto updated_result = HandleContainerUpdate(
-      container, package_map, flag_map, flag_val);
-  if (!updated_result.ok()) {
-    return Error() << "Failed to update container " << container
-                   << ":" << updated_result.error();
+    // mark override sticky
+    auto update = (**storage_files).MarkHasLocalOverride(package, flag, true);
+    if (!update.ok()) {
+      return Error() << "Failed to mark flag " << package + "." + flag << " sticky: "
+                     << update.error();
+    }
   }
 
-  auto copy_result = CreateBootSnapshotForContainer(container);
-  if (!copy_result.ok()) {
-    return Error() << "Failed to make a boot copy: " << copy_result.error();
+  auto write = WritePbToFile<LocalFlagOverrides>(*pb, pb_file);
+  if (!write.ok()) {
+    return Error() << "Failed to write pb to " << pb_file << ": " << write.error();
   }
 
   return {};
 }
 
-/// Update persistent boolean flag value
-Result<void> UpdateBooleanFlagValue(const std::string& package_name,
-                                    const std::string& flag_name,
-                                    const std::string& flag_value) {
-  auto container_result = FindContainer(package_name);
-  if (!container_result.ok()) {
-    return Error() << "Failed for find container for package " << package_name
-                   << ": " << container_result.error();
+/// Handle a server flag override request
+Result<void> HandleServerFlagOverride(const std::string& package,
+                                      const std::string& flag,
+                                      const std::string& flag_value) {
+  auto container = storage_files_manager.GetContainer(package);
+  if (!container.ok()) {
+      return Error() << "Failed to find package " << package << ": "
+                     << container.error();
   }
-  auto container = *container_result;
+  auto storage_files = storage_files_manager.GetStorageFiles(*container);
+  if (!storage_files.ok()) {
+    return Error() << storage_files.error();
+  }
+  return (**storage_files).UpdatePersistFlag(package, flag, flag_value);
+}
 
-  auto offset_result = FindBooleanFlagOffset(container, package_name, flag_name);
-  if (!offset_result.ok()) {
-    return Error() << "Failed to obtain " << package_name << "."
-                   << flag_name << " flag value offset: " << offset_result.error();
+/// Handle a flag override request
+void HandleFlagOverride(const StorageRequestMessage::FlagOverrideMessage& msg,
+                        StorageReturnMessage& return_msg) {
+  auto result = Result<void>();
+  if (msg.is_local()) {
+    result = HandleLocalFlagOverride(msg.package_name(),
+                                     msg.flag_name(),
+                                     msg.flag_value());
+  } else {
+    result = HandleServerFlagOverride(msg.package_name(),
+                                      msg.flag_name(),
+                                      msg.flag_value());
   }
 
-  auto mapped_file = aconfig_storage::get_mutable_mapped_file(
-      container, aconfig_storage::StorageFileType::flag_val);
-  if (!mapped_file.ok()) {
-    return Error() << "Failed to map flag value file for " << container
-                   << ": " << mapped_file.error();
+  if (!result.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = result.error().message();
+  } else {
+    return_msg.mutable_flag_override_message();
+  }
+}
+
+/// Handle a flag query request
+void HandlePersistFlagQuery(const StorageRequestMessage::FlagQueryMessage& msg,
+                            StorageReturnMessage& return_msg) {
+  auto container = storage_files_manager.GetContainer(msg.package_name());
+  if (!container.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = "Failed to find package " + msg.package_name() + ": "
+              + container.error().message();
+    return;
   }
 
-  if (flag_value != "true" && flag_value != "false") {
-    return Error() << "Invalid boolean flag value, it should be true|false";
+  // get flag local override value if local override exists
+  auto storage_files = storage_files_manager.GetStorageFiles(*container);
+  if (!storage_files.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = storage_files.error().message();
+    return;
+  }
+  auto const& entry = (**storage_files).GetStorageRecord();
+  auto overrides_pb = ReadPbFromFile<LocalFlagOverrides>(entry.local_overrides);
+  if (!overrides_pb.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = "Unable to read local overrides pb: " + overrides_pb.error().message();
+    return;
   }
 
-  auto update_result = aconfig_storage::set_boolean_flag_value(
-      *mapped_file, *offset_result, flag_value == "true");
-  if (!update_result.ok()) {
-    return Error() << "Failed to update flag value: " << update_result.error();
+  auto local_override_value = std::string();
+  for (auto& entry : overrides_pb->overrides()) {
+    if (msg.package_name() == entry.package_name()
+        && msg.flag_name() == entry.flag_name()) {
+      local_override_value = entry.flag_value();
+    }
+  }
+
+  // get flag server override value
+  auto result = (**storage_files).GetPersistFlagValueAndAttribute(
+      msg.package_name(), msg.flag_name());
+
+  if (!result.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = result.error().message();
+  } else {
+    auto result_msg = return_msg.mutable_flag_query_message();
+    result_msg->set_server_flag_value(result->first);
+    result_msg->set_local_flag_value(local_override_value);
+    result_msg->set_has_server_override(result->second & FlagInfoBit::HasServerOverride);
+    result_msg->set_is_readwrite(result->second & FlagInfoBit::IsReadWrite);
+    result_msg->set_has_local_override(result->second & FlagInfoBit::HasLocalOverride);
+  }
+}
+
+/// Remove all local overrides
+Result<void> RemoveAllLocalOverrides() {
+  for (auto const& record : storage_files_manager.GetAllStorageRecords()) {
+    auto overrides_pb = ReadPbFromFile<LocalFlagOverrides>(record->local_overrides);
+    if (!overrides_pb.ok()) {
+      return Error() << "Unable to read local overrides pb: " << overrides_pb.error();
+    }
+
+    auto storage_files = storage_files_manager.GetStorageFiles(record->container);
+    if (!storage_files.ok()) {
+      return storage_files.error();
+    }
+
+    for (auto& entry : overrides_pb->overrides()) {
+      auto update = (**storage_files).MarkHasLocalOverride(
+          entry.package_name(), entry.flag_name(), false);
+      if (!update.ok()) {
+        return Error() << "Failed to mark flag " << entry.package_name() + "." +
+            entry.flag_name() << " sticky: " << update.error();
+      }
+    }
+
+    if (unlink(record->local_overrides.c_str()) == -1) {
+      return ErrnoError() << "unlink() failed for " << record->local_overrides;
+    }
   }
 
   return {};
 }
 
-/// Query persistent boolean flag value
-Result<bool> GetBooleanFlagValue(const std::string& package_name,
-                                 const std::string& flag_name) {
-  auto container_result = FindContainer(package_name);
-  if (!container_result.ok()) {
-    return Error() << "Failed for find container for package " << package_name
-                   << ": " << container_result.error();
-  }
-  auto container = *container_result;
-  auto offset_result = FindBooleanFlagOffset(container, package_name, flag_name);
-  if (!offset_result.ok()) {
-    return Error() << "Failed to obtain " << package_name << "."
-                   << flag_name << " flag value offset: " << offset_result.error();
+/// Remove a local override
+Result<void> RemoveFlagLocalOverride(const std::string& package,
+                                     const std::string& flag) {
+  auto container = storage_files_manager.GetContainer(package);
+  if (!container.ok()) {
+      return Error() << "Failed to find package " << package << ": "
+                     << container.error();
   }
 
-  auto mapped_file_result = aconfig_storage::get_mutable_mapped_file(
-      container, aconfig_storage::StorageFileType::flag_val);
-  if (!mapped_file_result.ok()) {
-    return Error() << "Failed to map flag value file for " << container
-                   << ": " << mapped_file_result.error();
+  auto storage_files = storage_files_manager.GetStorageFiles(*container);
+  if (!storage_files.ok()) {
+    return storage_files.error();
+  }
+  const auto& record = (**storage_files).GetStorageRecord();
+  auto overrides_pb = ReadPbFromFile<LocalFlagOverrides>(record.local_overrides);
+  if (!overrides_pb.ok()) {
+    return Error() << "Unable to read local overrides pb: " << overrides_pb.error();
   }
 
-  auto ro_mapped_file = aconfig_storage::MappedStorageFile();
-  ro_mapped_file.file_ptr = mapped_file_result->file_ptr;
-  ro_mapped_file.file_size = mapped_file_result->file_size;
-  auto value_result = aconfig_storage::get_boolean_flag_value(
-      ro_mapped_file, *offset_result);
-  if (!value_result.ok()) {
-    return Error() << "Failed to get flag value: " << value_result.error();
+  auto updated_overrides = LocalFlagOverrides();
+  for (auto entry : overrides_pb->overrides()) {
+    if (entry.package_name() == package && entry.flag_name() == flag) {
+      auto update = (**storage_files).MarkHasLocalOverride(
+          entry.package_name(), entry.flag_name(), false);
+      if (!update.ok()) {
+        return Error() << "Failed to mark flag " << entry.package_name() + "." +
+            entry.flag_name() << " sticky: " << update.error();
+      }
+      continue;
+    }
+    auto kept_override = updated_overrides.add_overrides();
+    kept_override->set_package_name(entry.package_name());
+    kept_override->set_flag_name(entry.flag_name());
+    kept_override->set_flag_value(entry.flag_value());
   }
 
-  return *value_result;
+  if (updated_overrides.overrides_size() != overrides_pb->overrides_size()) {
+    auto result = WritePbToFile<LocalFlagOverrides>(
+        updated_overrides, record.local_overrides);
+    if (!result.ok()) {
+      return base::Error() << result.error();
+    }
+  }
+
+  return {};
+}
+
+/// Handle override removal request
+void HandleLocalOverrideRemoval(
+    const StorageRequestMessage::RemoveLocalOverrideMessage& msg,
+    StorageReturnMessage& return_msg) {
+  auto result = Result<void>();
+  if (msg.remove_all()) {
+    result = RemoveAllLocalOverrides();
+  } else {
+    result = RemoveFlagLocalOverride(msg.package_name(), msg.flag_name());
+  }
+
+  if (!result.ok()) {
+    auto* errmsg = return_msg.mutable_error_message();
+    *errmsg = result.error().message();
+  } else {
+    return_msg.mutable_remove_local_override_message();
+  }
 }
 
 } // namespace
 
 /// Initialize in memory aconfig storage records
 Result<void> InitializeInMemoryStorageRecords() {
-  auto records_pb = ReadStorageRecordsPb(kPersistentStorageRecordsFileName);
+  auto records_pb = ReadPbFromFile<storage_records_pb>(kPersistentStorageRecordsFileName);
   if (!records_pb.ok()) {
     return Error() << "Unable to read persistent storage records: "
                    << records_pb.error();
   }
 
-  persist_storage_records.clear();
   for (auto& entry : records_pb->files()) {
-    persist_storage_records.insert({entry.container(), StorageRecord(entry)});
+    auto storage_record = StorageRecord();
+    storage_record.version = entry.version();
+    storage_record.container = entry.container();
+    storage_record.package_map = entry.package_map();
+    storage_record.flag_map = entry.flag_map();
+    storage_record.flag_val = entry.flag_val();
+    storage_record.flag_info = entry.flag_info();
+    storage_record.local_overrides = entry.local_overrides();
+    storage_record.timestamp = entry.timestamp();
+    storage_files_manager.AddStorageFiles(entry.container(), storage_record);
   }
 
   return {};
@@ -455,19 +561,19 @@ Result<void> InitializePlatformStorage() {
     auto flag_file = std::string(storage_dir) + "/flag.map";
     auto value_file = std::string(storage_dir) + "/flag.val";
 
-    if (!FileExists(value_file)) {
+    if (!FileNonZeroSize(value_file)) {
       continue;
     }
 
-    auto updated_result = HandleContainerUpdate(
+    auto updated = AddOrUpdateStorageForContainer(
         container, package_file, flag_file, value_file);
-    if (!updated_result.ok()) {
-      return Error() << updated_result.error();
+    if (!updated.ok()) {
+      return Error() << updated.error();
     }
 
-    auto copy_result = CreateBootSnapshotForContainer(container);
-    if (!copy_result.ok()) {
-      return Error() << copy_result.error();
+    auto copied = CreateBootSnapshotForContainer(container);
+    if (!copied.ok()) {
+      return Error() << copied.error();
     }
   }
 
@@ -481,44 +587,25 @@ void HandleSocketRequest(const StorageRequestMessage& message,
     case StorageRequestMessage::kNewStorageMessage: {
       LOG(INFO) << "received a new storage request";
       auto msg = message.new_storage_message();
-      auto result = AddNewStorage(msg.container(),
-                                  msg.package_map(),
-                                  msg.flag_map(),
-                                  msg.flag_value());
-      if (!result.ok()) {
-        auto* errmsg = return_message.mutable_error_message();
-        *errmsg = result.error().message();
-      } else {
-        return_message.mutable_new_storage_message();
-      }
+      HandleNewStorage(msg, return_message);
       break;
     }
     case StorageRequestMessage::kFlagOverrideMessage: {
       LOG(INFO) << "received a flag override request";
       auto msg = message.flag_override_message();
-      auto result = UpdateBooleanFlagValue(msg.package_name(),
-                                           msg.flag_name(),
-                                           msg.flag_value());
-      if (!result.ok()) {
-        auto* errmsg = return_message.mutable_error_message();
-        *errmsg = result.error().message();
-      } else {
-        return_message.mutable_flag_override_message();
-      }
+      HandleFlagOverride(msg, return_message);
       break;
     }
     case StorageRequestMessage::kFlagQueryMessage: {
       LOG(INFO) << "received a flag query request";
       auto msg = message.flag_query_message();
-      auto result = GetBooleanFlagValue(msg.package_name(),
-                                        msg.flag_name());
-      if (!result.ok()) {
-        auto* errmsg = return_message.mutable_error_message();
-        *errmsg = result.error().message();
-      } else {
-        auto return_msg = return_message.mutable_flag_query_message();
-        return_msg->set_flag_value(*result ? "true" : "false");
-      }
+      HandlePersistFlagQuery(msg, return_message);
+      break;
+    }
+    case StorageRequestMessage::kRemoveLocalOverrideMessage: {
+      LOG(INFO) << "received a local override removal request";
+      auto msg = message.remove_local_override_message();
+      HandleLocalOverrideRemoval(msg, return_message);
       break;
     }
     default:
