@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
+#include <memory>
 #include <string>
+#include <dirent.h>
 
 #include <android-base/file.h>
 #include <android-base/logging.h>
+#include <android-base/properties.h>
 
 #include "storage_files_manager.h"
 #include "aconfigd_util.h"
@@ -41,6 +44,18 @@ Result<void> Aconfigd::HandleFlagOverride(
   return {};
 }
 
+/// Handle ota flag staging request
+Result<void> Aconfigd::HandleOTAStaging(
+    const StorageRequestMessage::OTAFlagStagingMessage& msg,
+    StorageReturnMessage& return_msg) {
+  auto ota_flags_pb_file = root_dir_ + "/flags/ota.pb";
+  auto result = WritePbToFile<StorageRequestMessage::OTAFlagStagingMessage>(
+      msg, ota_flags_pb_file);
+  RETURN_IF_ERROR(result, "Failed to stage OTA flags");
+  return_msg.mutable_ota_staging_message();
+  return {};
+}
+
 /// Handle new storage request
 Result<void> Aconfigd::HandleNewStorage(
     const StorageRequestMessage::NewStorageMessage& msg,
@@ -55,10 +70,6 @@ Result<void> Aconfigd::HandleNewStorage(
 
   auto copy = storage_files_manager_->CreateStorageBootCopy(msg.container());
   RETURN_IF_ERROR(copy, "Failed to make a boot copy for " + msg.container());
-
-  write_result = storage_files_manager_->WriteAvailableStorageRecordsToFile(
-      available_storage_records_);
-  RETURN_IF_ERROR(write_result, "Failed to write to available storage records");
 
   auto result_msg = return_msg.mutable_new_storage_message();
   result_msg->set_storage_updated(*updated);
@@ -152,8 +163,63 @@ Result<void> Aconfigd::HandleListStorage(
   return {};
 }
 
+/// Read OTA flag overrides to be applied for current build
+Result<std::vector<FlagOverride>> Aconfigd::ReadOTAFlagOverridesToApply() {
+  auto ota_flags = std::vector<FlagOverride>();
+  auto ota_flags_pb_file = root_dir_ + "/flags/ota.pb";
+  if (FileExists(ota_flags_pb_file)) {
+    auto build_id = GetProperty("ro.build.fingerprint", "");
+    auto ota_flags_pb = ReadPbFromFile<StorageRequestMessage::OTAFlagStagingMessage>(
+        ota_flags_pb_file);
+    RETURN_IF_ERROR(ota_flags_pb, "Failed to read ota flags from pb file");
+    if (ota_flags_pb->build_id() == build_id) {
+      for (const auto& entry : ota_flags_pb->overrides()) {
+        ota_flags.push_back(entry);
+      }
+    }
+  }
+  return ota_flags;
+}
+
+/// Write remaining OTA flag overrides back to pb file
+Result<void> Aconfigd::WriteRemainingOTAOverrides(
+    const std::vector<FlagOverride>& ota_flags) {
+  auto ota_flags_pb_file = root_dir_ + "/flags/ota.pb";
+
+  if (!ota_flags.empty()) {
+    auto ota_flags_pb = StorageRequestMessage::OTAFlagStagingMessage();
+    auto build_id = GetProperty("ro.build.fingerprint", "");
+    ota_flags_pb.set_build_id(build_id);
+    for (auto const& entry : ota_flags) {
+      auto* flag = ota_flags_pb.add_overrides();
+      flag->set_package_name(entry.package_name());
+      flag->set_flag_name(entry.flag_name());
+      flag->set_flag_value(entry.flag_value());
+    }
+    auto result = WritePbToFile<StorageRequestMessage::OTAFlagStagingMessage>(
+        ota_flags_pb, ota_flags_pb_file);
+    RETURN_IF_ERROR(result, "Failed to write remaining staged OTA flags");
+  } else {
+    if (FileExists(ota_flags_pb_file)) {
+      unlink(ota_flags_pb_file.c_str());
+    }
+  }
+
+  return {};
+}
+
 /// Initialize in memory aconfig storage records
 Result<void> Aconfigd::InitializeInMemoryStorageRecords() {
+  // remove old records pb
+  if (FileExists("/metadata/aconfig/persistent_storage_file_records.pb")) {
+    unlink("/metadata/aconfig/persistent_storage_file_records.pb");
+  }
+
+  // remove old records pb
+  if (FileExists("/metadata/aconfig/persist_storage_file_records.pb")) {
+    unlink("/metadata/aconfig/persist_storage_file_records.pb");
+  }
+
   auto records_pb = ReadPbFromFile<PersistStorageRecords>(persist_storage_records_);
   RETURN_IF_ERROR(records_pb, "Unable to read persistent storage records");
   for (const auto& entry : records_pb->records()) {
@@ -164,6 +230,16 @@ Result<void> Aconfigd::InitializeInMemoryStorageRecords() {
 
 /// Initialize platform RO partition flag storage
 Result<void> Aconfigd::InitializePlatformStorage() {
+  auto init_result = InitializeInMemoryStorageRecords();
+  RETURN_IF_ERROR(init_result, "Failed to init from persist stoage records");
+
+  auto remove_result = RemoveFilesInDir(root_dir_ + "/boot");
+  RETURN_IF_ERROR(remove_result, "Failed to clean boot dir");
+
+  auto ota_flags = ReadOTAFlagOverridesToApply();
+  RETURN_IF_ERROR(ota_flags, "Failed to get remaining staged OTA flags");
+  bool apply_ota_flag = !(ota_flags->empty());
+
   auto value_files = std::vector<std::pair<std::string, std::string>>{
     {"system", "/system/etc/aconfig"},
     {"system_ext", "/system_ext/etc/aconfig"},
@@ -184,17 +260,84 @@ Result<void> Aconfigd::InitializePlatformStorage() {
     RETURN_IF_ERROR(updated, "Failed to add or update storage for container "
                     + container);
 
+    if (apply_ota_flag) {
+      ota_flags = storage_files_manager_->ApplyOTAFlagsForContainer(
+          container, *ota_flags);
+      RETURN_IF_ERROR(ota_flags, "Failed to apply staged OTA flags");
+    }
+
     auto write_result = storage_files_manager_->WritePersistStorageRecordsToFile(
         persist_storage_records_);
     RETURN_IF_ERROR(write_result, "Failed to write to persist storage records");
 
     auto copied = storage_files_manager_->CreateStorageBootCopy(container);
     RETURN_IF_ERROR(copied, "Failed to create boot snapshot for container "
-                    + container)
+                    + container);
+  }
 
-    write_result = storage_files_manager_->WriteAvailableStorageRecordsToFile(
-        available_storage_records_);
-    RETURN_IF_ERROR(write_result, "Failed to write to available storage records");
+  if (apply_ota_flag) {
+    auto result = WriteRemainingOTAOverrides(*ota_flags);
+    RETURN_IF_ERROR(result, "Failed to write remaining staged OTA flags");
+  }
+
+  return {};
+}
+
+/// Initialize mainline flag storage
+Result<void> Aconfigd::InitializeMainlineStorage() {
+  auto init_result = InitializeInMemoryStorageRecords();
+  RETURN_IF_ERROR(init_result, "Failed to init from persist stoage records");
+
+  auto ota_flags = ReadOTAFlagOverridesToApply();
+  RETURN_IF_ERROR(ota_flags, "Failed to get remaining staged OTA flags");
+  bool apply_ota_flag = !(ota_flags->empty());
+
+  auto apex_dir = std::unique_ptr<DIR, int (*)(DIR*)>(opendir("/apex"), closedir);
+  if (!apex_dir) {
+    return {};
+  }
+
+  struct dirent* entry;
+  while ((entry = readdir(apex_dir.get())) != nullptr) {
+    if (entry->d_type != DT_DIR) continue;
+
+    auto container = std::string(entry->d_name);
+    if (container[0] == '.') continue;
+    if (container.find('@') != std::string::npos) continue;
+    if (container == "sharedlibs") continue;
+
+    auto storage_dir = std::string("/apex/") + container + "/etc";
+    auto package_file = std::string(storage_dir) + "/package.map";
+    auto flag_file = std::string(storage_dir) + "/flag.map";
+    auto value_file = std::string(storage_dir) + "/flag.val";
+
+    if (!FileExists(value_file) || !FileNonZeroSize(value_file)) {
+      continue;
+    }
+
+    auto updated = storage_files_manager_->AddOrUpdateStorageFiles(
+        container, package_file, flag_file, value_file);
+    RETURN_IF_ERROR(updated, "Failed to add or update storage for container "
+                    + container);
+
+    if (apply_ota_flag) {
+      ota_flags = storage_files_manager_->ApplyOTAFlagsForContainer(
+          container, *ota_flags);
+      RETURN_IF_ERROR(ota_flags, "Failed to apply staged OTA flags");
+    }
+
+    auto write_result = storage_files_manager_->WritePersistStorageRecordsToFile(
+        persist_storage_records_);
+    RETURN_IF_ERROR(write_result, "Failed to write to persist storage records");
+
+    auto copied = storage_files_manager_->CreateStorageBootCopy(container);
+    RETURN_IF_ERROR(copied, "Failed to create boot snapshot for container "
+                    + container);
+  }
+
+  if (apply_ota_flag) {
+    auto result = WriteRemainingOTAOverrides(*ota_flags);
+    RETURN_IF_ERROR(result, "Failed to write remaining staged OTA flags");
   }
 
   return {};
@@ -217,9 +360,15 @@ Result<void> Aconfigd::HandleSocketRequest(const StorageRequestMessage& message,
     case StorageRequestMessage::kFlagOverrideMessage: {
       auto msg = message.flag_override_message();
       LOG(INFO) << "received a" << (msg.is_local() ? " local " : " server ")
-          << "flag override request for " << msg.package_name() << "/"
-          << msg.flag_name() << " to " << msg.flag_value();
+                << "flag override request for " << msg.package_name() << "/"
+                << msg.flag_name() << " to " << msg.flag_value();
       result = HandleFlagOverride(msg, return_message);
+      break;
+    }
+    case StorageRequestMessage::kOtaStagingMessage: {
+      auto msg = message.ota_staging_message();
+      LOG(INFO) << "received ota flag staging requests for " << msg.build_id();
+      result = HandleOTAStaging(msg, return_message);
       break;
     }
     case StorageRequestMessage::kFlagQueryMessage: {

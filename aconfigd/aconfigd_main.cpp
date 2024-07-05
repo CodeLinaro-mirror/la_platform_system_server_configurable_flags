@@ -26,28 +26,26 @@
 using namespace android::aconfigd;
 using namespace android::base;
 
-static int aconfigd_init() {
+static int aconfigd_platform_init() {
   auto aconfigd = Aconfigd(kAconfigdRootDir,
-                           kPersistentStorageRecordsFileName,
-                           kAvailableStorageRecordsFileName);
+                           kPersistentStorageRecordsFileName);
 
-  auto init_result = aconfigd.InitializeInMemoryStorageRecords();
+  auto init_result = aconfigd.InitializePlatformStorage();
   if (!init_result.ok()) {
-    LOG(ERROR) << "Failed to initialize persistent storage records in memory: "
-               << init_result.error();
+    LOG(ERROR) << "failed to initialize platform storage records: " << init_result.error();
     return 1;
   }
 
-  // clear boot dir to start fresh at each boot
-  auto remove_result = RemoveFilesInDir("/metadata/aconfig/boot");
-  if (!remove_result.ok()) {
-    LOG(ERROR) <<"failed to clear boot dir: " << remove_result.error();
-    return 1;
-  }
+  return 0;
+}
 
-  auto plat_result = aconfigd.InitializePlatformStorage();
-  if (!plat_result.ok()) {
-    LOG(ERROR) << "failed to initialize storage records: " << plat_result.error();
+static int aconfigd_mainline_init() {
+  auto aconfigd = Aconfigd(kAconfigdRootDir,
+                           kPersistentStorageRecordsFileName);
+
+  auto init_result = aconfigd.InitializeMainlineStorage();
+  if (!init_result.ok()) {
+    LOG(ERROR) << "failed to initialize mainline storage records: " << init_result.error();
     return 1;
   }
 
@@ -62,7 +60,7 @@ static Result<StorageRequestMessages> receiveMessage(int client_fd) {
     auto chunk_bytes =
         TEMP_FAILURE_RETRY(recv(client_fd, size_buffer + size_bytes_received,
                                 4 - size_bytes_received, 0));
-    if (chunk_bytes < 0) {
+    if (chunk_bytes <= 0) {
       return ErrnoError() << "received error polling for message size";
     }
     size_bytes_received += chunk_bytes;
@@ -77,7 +75,7 @@ static Result<StorageRequestMessages> receiveMessage(int client_fd) {
     auto chunk_bytes = TEMP_FAILURE_RETRY(
         recv(client_fd, payload_buffer + payload_bytes_received,
              payload_size - payload_bytes_received, 0));
-    if (chunk_bytes < 0) {
+    if (chunk_bytes <= 0) {
       return ErrnoError() << "received error polling for message payload";
     }
     payload_bytes_received += chunk_bytes;
@@ -106,20 +104,27 @@ static Result<void> sendMessage(int client_fd, const StorageReturnMessages& msg)
   bytes[2] = (msg_size >> 8) & 0xFF;
   bytes[3] = (msg_size >> 0) & 0xFF;
 
-  auto num_bytes = TEMP_FAILURE_RETRY(send(client_fd, bytes, 4, 0));
-  if (num_bytes < 0) {
-    return ErrnoError() << "send() failed for return msg size";
-  } else if (num_bytes != 4) {
-    return Error() << "send() failed for return msg size, sent " << num_bytes
-                   << " bytes expect 4 bytes";
+  int payload_bytes_sent = 0;
+  while (payload_bytes_sent < 4) {
+    auto chunk_bytes = TEMP_FAILURE_RETRY(
+        send(client_fd, bytes + payload_bytes_sent,
+             4 - payload_bytes_sent, 0));
+    if (chunk_bytes <= 0) {
+      return ErrnoError() << "send() failed for return msg size";
+    }
+    payload_bytes_sent += chunk_bytes;
   }
 
-  num_bytes = TEMP_FAILURE_RETRY(send(client_fd, content.c_str(), content.size(), 0));
-  if (num_bytes < 0) {
-    return ErrnoError() << "send() failed for return msg";
-  } else if (num_bytes != content.size()) {
-    return Error() << "send() failed for return msg, sent " << num_bytes
-                   << " bytes expect " << content.size() << " bytes";
+  payload_bytes_sent = 0;
+  const char* payload_buffer = content.c_str();
+  while (payload_bytes_sent < content.size()) {
+    auto chunk_bytes = TEMP_FAILURE_RETRY(
+        send(client_fd, payload_buffer + payload_bytes_sent,
+             content.size() - payload_bytes_sent, 0));
+    if (chunk_bytes < 0) {
+      return ErrnoError() << "send() failed for return msg";
+    }
+    payload_bytes_sent += chunk_bytes;
   }
 
   return {};
@@ -127,8 +132,7 @@ static Result<void> sendMessage(int client_fd, const StorageReturnMessages& msg)
 
 static int aconfigd_start() {
   auto aconfigd = Aconfigd(kAconfigdRootDir,
-                           kPersistentStorageRecordsFileName,
-                           kAvailableStorageRecordsFileName);
+                           kPersistentStorageRecordsFileName);
 
   auto init_result = aconfigd.InitializeInMemoryStorageRecords();
   if (!init_result.ok()) {
@@ -199,14 +203,14 @@ int main(int argc, char** argv) {
 
   android::base::InitLogging(argv, &android::base::KernelLogger);
 
-  if (argc > 2 || (argc == 2 && strcmp("--initialize", argv[1]) != 0)) {
+  if (argc == 1) {
+    return aconfigd_start();
+  } else if (argc == 2 && strcmp(argv[1], "--platform_init") == 0) {
+    return aconfigd_platform_init();
+  } else if (argc == 2 && strcmp(argv[1], "--mainline_init") == 0) {
+    return aconfigd_mainline_init();
+  } else {
     LOG(ERROR) << "invalid aconfigd command";
     return 1;
   }
-
-  if (argc == 2 && strcmp("--initialize", argv[1]) == 0) {
-    return aconfigd_init();
-  }
-
-  return aconfigd_start();
 }
