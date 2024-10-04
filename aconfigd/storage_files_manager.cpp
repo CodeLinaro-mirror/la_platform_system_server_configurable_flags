@@ -15,9 +15,11 @@
  * limitations under the License.
  */
 
+#include "storage_files_manager.h"
+
 #include "aconfigd.h"
 #include "aconfigd_util.h"
-#include "storage_files_manager.h"
+#include "com_android_aconfig_new_storage.h"
 
 using namespace aconfig_storage;
 
@@ -263,11 +265,9 @@ namespace android {
 
   /// apply flag override
   base::Result<void> StorageFilesManager::UpdateFlagValue(
-      const std::string& package_name,
-      const std::string& flag_name,
+      const std::string& package_name, const std::string& flag_name,
       const std::string& flag_value,
-      bool is_local_override) {
-
+      const StorageRequestMessage::FlagOverrideType override_type) {
     auto container = GetContainer(package_name);
     RETURN_IF_ERROR(container, "Failed to find owning container");
 
@@ -277,12 +277,36 @@ namespace android {
     auto context = (**storage_files).GetPackageFlagContext(package_name, flag_name);
     RETURN_IF_ERROR(context, "Failed to find package flag context");
 
-    if (is_local_override) {
-      auto update = (**storage_files).SetLocalFlagValue(*context, flag_value);
-      RETURN_IF_ERROR(update, "Failed to set local flag override");
-    } else {
-      auto update =(**storage_files).SetServerFlagValue(*context, flag_value);
-      RETURN_IF_ERROR(update, "Failed to set server flag value");
+    switch (override_type) {
+      case StorageRequestMessage::LOCAL_ON_REBOOT: {
+        auto update = (**storage_files).SetLocalFlagValue(*context, flag_value);
+        RETURN_IF_ERROR(update, "Failed to set local flag override");
+        break;
+      }
+      case StorageRequestMessage::SERVER_ON_REBOOT: {
+        auto update =
+            (**storage_files).SetServerFlagValue(*context, flag_value);
+        RETURN_IF_ERROR(update, "Failed to set server flag value");
+        break;
+      }
+      case StorageRequestMessage::LOCAL_IMMEDIATE: {
+        if (!com::android::aconfig_new_storage::
+                support_immediate_local_overrides()) {
+          return base::Error() << "local immediate override not supported";
+        }
+
+        auto updateOverride =
+            (**storage_files).SetLocalFlagValue(*context, flag_value);
+        RETURN_IF_ERROR(updateOverride, "Failed to set local flag override");
+        auto updateBootFile =
+            (**storage_files)
+                .WriteLocalOverrideToBootCopy(*context, flag_value);
+        RETURN_IF_ERROR(updateBootFile,
+                        "Failed to write local override to boot file");
+        break;
+      }
+      default:
+        return base::Error() << "unknown flag override type";
     }
 
     return {};

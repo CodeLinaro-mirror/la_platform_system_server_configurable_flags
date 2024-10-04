@@ -35,10 +35,9 @@ namespace aconfigd {
 Result<void> Aconfigd::HandleFlagOverride(
     const StorageRequestMessage::FlagOverrideMessage& msg,
     StorageReturnMessage& return_msg) {
-  auto result = storage_files_manager_->UpdateFlagValue(msg.package_name(),
-                                                      msg.flag_name(),
-                                                      msg.flag_value(),
-                                                      msg.is_local());
+  auto result = storage_files_manager_->UpdateFlagValue(
+      msg.package_name(), msg.flag_name(), msg.flag_value(),
+      msg.override_type());
   RETURN_IF_ERROR(result, "Failed to set flag override");
   return_msg.mutable_flag_override_message();
   return {};
@@ -229,7 +228,8 @@ Result<void> Aconfigd::InitializeInMemoryStorageRecords() {
 }
 
 /// Initialize platform RO partition flag storage
-Result<void> Aconfigd::InitializePlatformStorage() {
+Result<void> Aconfigd::InitializePlatformStorage(
+    std::vector<std::pair<std::string,std::string>> partitions) {
   auto init_result = InitializeInMemoryStorageRecords();
   RETURN_IF_ERROR(init_result, "Failed to init from persist stoage records");
 
@@ -240,13 +240,7 @@ Result<void> Aconfigd::InitializePlatformStorage() {
   RETURN_IF_ERROR(ota_flags, "Failed to get remaining staged OTA flags");
   bool apply_ota_flag = !(ota_flags->empty());
 
-  auto value_files = std::vector<std::pair<std::string, std::string>>{
-    {"system", "/system/etc/aconfig"},
-    {"system_ext", "/system_ext/etc/aconfig"},
-    {"vendor", "/vendor/etc/aconfig"},
-    {"product", "/product/etc/aconfig"}};
-
-  for (auto const& [container, storage_dir] : value_files) {
+  for (auto const& [container, storage_dir] : partitions) {
     auto package_file = std::string(storage_dir) + "/package.map";
     auto flag_file = std::string(storage_dir) + "/flag.map";
     auto value_file = std::string(storage_dir) + "/flag.val";
@@ -280,6 +274,34 @@ Result<void> Aconfigd::InitializePlatformStorage() {
     RETURN_IF_ERROR(result, "Failed to write remaining staged OTA flags");
   }
 
+  // TODO remove this logic once new storage launch complete
+  // if flag enable_only_new_storage is true, writes a marker file
+  {
+    auto flags = storage_files_manager_->ListFlagsInPackage("com.android.aconfig.flags");
+    RETURN_IF_ERROR(flags, "Failed to list flags");
+    bool enable_only_new_storage = false;
+    for (const auto& flag : *flags) {
+      if (flag.flag_name == "enable_only_new_storage") {
+        enable_only_new_storage = (flag.boot_flag_value == "true");
+        break;
+      }
+    }
+    auto marker_file = std::string("/metadata/aconfig/boot/enable_only_new_storage");
+    if (enable_only_new_storage) {
+      if (!FileExists(marker_file)) {
+        int fd = open(marker_file.c_str(), O_CREAT, 0644);
+        if (fd == -1) {
+          return ErrnoError() << "failed to create marker file";
+        }
+        close(fd);
+      }
+    } else {
+      if (FileExists(marker_file)) {
+        unlink(marker_file.c_str());
+      }
+    }
+  }
+
   return {};
 }
 
@@ -287,10 +309,6 @@ Result<void> Aconfigd::InitializePlatformStorage() {
 Result<void> Aconfigd::InitializeMainlineStorage() {
   auto init_result = InitializeInMemoryStorageRecords();
   RETURN_IF_ERROR(init_result, "Failed to init from persist stoage records");
-
-  auto ota_flags = ReadOTAFlagOverridesToApply();
-  RETURN_IF_ERROR(ota_flags, "Failed to get remaining staged OTA flags");
-  bool apply_ota_flag = !(ota_flags->empty());
 
   auto apex_dir = std::unique_ptr<DIR, int (*)(DIR*)>(opendir("/apex"), closedir);
   if (!apex_dir) {
@@ -320,12 +338,6 @@ Result<void> Aconfigd::InitializeMainlineStorage() {
     RETURN_IF_ERROR(updated, "Failed to add or update storage for container "
                     + container);
 
-    if (apply_ota_flag) {
-      ota_flags = storage_files_manager_->ApplyOTAFlagsForContainer(
-          container, *ota_flags);
-      RETURN_IF_ERROR(ota_flags, "Failed to apply staged OTA flags");
-    }
-
     auto write_result = storage_files_manager_->WritePersistStorageRecordsToFile(
         persist_storage_records_);
     RETURN_IF_ERROR(write_result, "Failed to write to persist storage records");
@@ -333,11 +345,6 @@ Result<void> Aconfigd::InitializeMainlineStorage() {
     auto copied = storage_files_manager_->CreateStorageBootCopy(container);
     RETURN_IF_ERROR(copied, "Failed to create boot snapshot for container "
                     + container);
-  }
-
-  if (apply_ota_flag) {
-    auto result = WriteRemainingOTAOverrides(*ota_flags);
-    RETURN_IF_ERROR(result, "Failed to write remaining staged OTA flags");
   }
 
   return {};
@@ -359,8 +366,8 @@ Result<void> Aconfigd::HandleSocketRequest(const StorageRequestMessage& message,
     }
     case StorageRequestMessage::kFlagOverrideMessage: {
       auto msg = message.flag_override_message();
-      LOG(INFO) << "received a" << (msg.is_local() ? " local " : " server ")
-                << "flag override request for " << msg.package_name() << "/"
+      LOG(INFO) << "received a '" << OverrideTypeToStr(msg.override_type())
+                << "' flag override request for " << msg.package_name() << "/"
                 << msg.flag_name() << " to " << msg.flag_value();
       result = HandleFlagOverride(msg, return_message);
       break;
