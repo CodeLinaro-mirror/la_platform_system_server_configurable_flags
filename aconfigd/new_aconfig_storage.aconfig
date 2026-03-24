@@ -79,6 +79,14 @@ flag {
 }
 
 flag {
+    name: "enable_unified_storage"
+    namespace: "core_experiments_team_internal"
+    description: "enable unified aconfig storage file"
+    bug: "452061462"
+    is_fixed_read_only: true
+}
+
+flag {
     name: "enable_bootloader_sync"
     namespace: "core_experiments_team_internal"
     description: "aconfigd will sync certain flags to misc partition for the bootloader to read"
