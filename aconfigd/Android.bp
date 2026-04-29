@@ -6,6 +6,7 @@ rust_binary {
         "libaconfig_new_storage_flags_rust",
         "libaconfigd_rust",
         "libandroid_logger",
+        "libcommand_fds",
         "libkernlog",
         "librustutils",
         "liblibc",

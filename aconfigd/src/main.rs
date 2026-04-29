@@ -19,6 +19,7 @@
 //! (2) initialize and maintain a persistent socket based service
 
 use clap::Parser;
+use command_fds::inherited::init_inherited_fds;
 use kernlog::KernelLog;
 use log::{error, info, warn};
 use std::panic;
@@ -70,7 +71,7 @@ fn setup_logger(command: &Command) {
     // This needs to be called before logger initialization as logger setup will
     // create a file descriptor.
     unsafe {
-        rustutils::inherited_fd::init_once().unwrap_or_else(|e| {
+        init_inherited_fds().unwrap_or_else(|e| {
             handle_error_and_exit(
                 e,
                 "failed to run init_once for inherited fds",
