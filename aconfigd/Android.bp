@@ -32,6 +32,7 @@ rust_aconfig_library {
     name: "libaconfig_new_storage_flags_rust",
     crate_name: "aconfig_new_storage_flags",
     aconfig_declarations: "aconfig_new_storage_flags",
+    host_supported: true,
     apex_available: [
         "//apex_available:anyapex",
         "//apex_available:platform",

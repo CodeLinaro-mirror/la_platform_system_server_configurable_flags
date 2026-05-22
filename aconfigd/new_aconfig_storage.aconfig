@@ -93,3 +93,11 @@ flag {
     bug: "477200886"
     is_fixed_read_only: true
 }
+
+flag {
+    name: "exec_to_invoke_aflags"
+    namespace: "core_experiments_team_internal"
+    description: "Use exec to invoke aflags instead of spawn to avoid buffering output."
+    bug: "502852101"
+}
+
