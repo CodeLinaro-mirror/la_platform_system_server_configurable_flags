@@ -17,16 +17,6 @@ flag {
 }
 
 flag {
-    name: "support_clear_local_overrides_immediately"
-    namespace: "core_experiments_team_internal"
-    description: "Support ability to clear local overrides immediately."
-    bug: "360205436"
-    metadata {
-        purpose: PURPOSE_BUGFIX
-    }
-}
-
-flag {
   name: "enable_aconfigd_from_mainline"
   namespace: "core_experiments_team_internal"
   bug: "369808805"
