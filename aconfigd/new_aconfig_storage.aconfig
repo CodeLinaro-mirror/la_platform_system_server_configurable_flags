@@ -90,4 +90,13 @@ flag {
     description: "Use exec to invoke aflags instead of spawn to avoid buffering output."
     bug: "502852101"
 }
-
+flag {
+    name: "writeback_unstaged_ota_flags"
+    namespace: "core_experiments_team_internal"
+    description: "Write back unstaged OTA flags to ota.pb during boot"
+    bug: "369808805"
+    is_fixed_read_only: true
+    metadata {
+        purpose: PURPOSE_BUGFIX
+    }
+}

@@ -40,6 +40,19 @@ rust_aconfig_library {
     min_sdk_version: "34",
 }
 
+rust_aconfig_library {
+    name: "libaconfig_new_storage_flags_rust_test",
+    crate_name: "aconfig_new_storage_flags",
+    aconfig_declarations: "aconfig_new_storage_flags",
+    host_supported: true,
+    mode: "test",
+    apex_available: [
+        "//apex_available:anyapex",
+        "//apex_available:platform",
+    ],
+    min_sdk_version: "34",
+}
+
 java_aconfig_library {
     name: "aconfig_new_storage_flags_lib",
     aconfig_declarations: "aconfig_new_storage_flags",
