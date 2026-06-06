@@ -18,6 +18,7 @@ use aconfigd_protos::ProtoStorageReturnMessage;
 use aconfigd_rust::aconfigd::Aconfigd;
 use anyhow::{anyhow, bail, Result};
 use log::{debug, error, info};
+use rustutils::android::sockets;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
@@ -31,7 +32,7 @@ const ACONFIGD_SOCKET_BACKLOG: i32 = 8;
 
 /// start aconfigd socket service
 pub fn start_socket() -> Result<()> {
-    let fd = rustutils::sockets::android_get_control_socket(ACONFIGD_SOCKET)?;
+    let fd = sockets::android_get_control_socket(ACONFIGD_SOCKET)?;
 
     // SAFETY: Safe because this doesn't modify any memory and we check the return value.
     let ret = unsafe { libc::listen(fd.as_raw_fd(), ACONFIGD_SOCKET_BACKLOG) };
@@ -83,8 +84,8 @@ pub fn platform_init() -> Result<()> {
     };
 
     let mut aconfigd = Aconfigd::new(Path::new(ACONFIGD_ROOT_DIR), Path::new(storage_records));
-    if !aconfig_new_storage_flags::optimize_boot_copy_creation() {
-        aconfigd.remove_boot_files()?;
+    if aconfig_new_storage_flags::detect_device_build_switch() {
+        aconfigd.check_for_flag_wipe()?;
     }
     aconfigd.initialize_from_storage_record()?;
     Ok(aconfigd.initialize_platform_storage()?)

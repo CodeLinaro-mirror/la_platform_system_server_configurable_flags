@@ -17,24 +17,6 @@ flag {
 }
 
 flag {
-    name: "support_clear_local_overrides_immediately"
-    namespace: "core_experiments_team_internal"
-    description: "Support ability to clear local overrides immediately."
-    bug: "360205436"
-    metadata {
-        purpose: PURPOSE_BUGFIX
-    }
-}
-
-flag {
-    name: "enable_full_rust_system_aconfigd"
-    namespace: "core_experiments_team_internal"
-    description: "enable full rust implementation aconfigd"
-    is_fixed_read_only: true
-    bug: "312444587"
-}
-
-flag {
   name: "enable_aconfigd_from_mainline"
   namespace: "core_experiments_team_internal"
   bug: "369808805"
@@ -43,31 +25,78 @@ flag {
 }
 
 flag {
-  name: "bluetooth_flag_value_bug_fix"
-  namespace: "core_experiments_team_internal"
-  bug: "391802823"
-  description: "Fix bluetooth module java flag value inconsistency"
-  is_fixed_read_only: true
-  metadata {
-    purpose: PURPOSE_BUGFIX
-  }
-}
-
-flag {
-  name: "optimize_boot_copy_creation"
-  namespace: "core_experiments_team_internal"
-  bug: "409943165"
-  description: "Fix the issue that boot storage files are created unecessarily"
-  is_fixed_read_only: true
-  metadata {
-    purpose: PURPOSE_BUGFIX
-  }
-}
-
-flag {
     name: "enable_earlier_aconfigd"
     namespace: "core_experiments_team_internal"
     description: "enable earlier boot aconfigd, move aconfigd start from post-fs to early-init"
     is_fixed_read_only: true
     bug: "427267284"
+}
+
+flag {
+    name: "read_only_flag_for_test"
+    namespace: "performance"
+    description: "Read-only flag for perf testing."
+    is_fixed_read_only: true
+    bug: "447177427"
+}
+
+flag {
+    name: "read_write_flag_for_test"
+    namespace: "performance"
+    description: "Read/write flag for perf testing."
+    bug: "447177427"
+}
+
+flag {
+    name: "stop_loading_flag_default_value"
+    namespace: "core_experiments_team_internal"
+    description: "stop loading flag default value into device_config."
+    bug: "450109314"
+    metadata {
+        purpose: PURPOSE_BUGFIX
+    }
+}
+
+flag {
+    name: "detect_device_build_switch"
+    namespace: "core_experiments_team_internal"
+    description: "detect device build type change and clear all overrides"
+    bug: "467066835"
+    metadata {
+        purpose: PURPOSE_BUGFIX
+    }
+    is_fixed_read_only: true
+}
+
+flag {
+    name: "enable_unified_storage"
+    namespace: "core_experiments_team_internal"
+    description: "enable unified aconfig storage file"
+    bug: "452061462"
+    is_fixed_read_only: true
+}
+
+flag {
+    name: "enable_bootloader_sync"
+    namespace: "core_experiments_team_internal"
+    description: "aconfigd will sync certain flags to misc partition for the bootloader to read"
+    bug: "477200886"
+    is_fixed_read_only: true
+}
+
+flag {
+    name: "exec_to_invoke_aflags"
+    namespace: "core_experiments_team_internal"
+    description: "Use exec to invoke aflags instead of spawn to avoid buffering output."
+    bug: "502852101"
+}
+flag {
+    name: "writeback_unstaged_ota_flags"
+    namespace: "core_experiments_team_internal"
+    description: "Write back unstaged OTA flags to ota.pb during boot"
+    bug: "369808805"
+    is_fixed_read_only: true
+    metadata {
+        purpose: PURPOSE_BUGFIX
+    }
 }

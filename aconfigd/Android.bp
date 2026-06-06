@@ -6,6 +6,8 @@ rust_binary {
         "libaconfig_new_storage_flags_rust",
         "libaconfigd_rust",
         "libandroid_logger",
+        "libcommand_fds",
+        "libkernlog",
         "librustutils",
         "liblibc",
         // TODO(370864013): Remove this once the CTS annotation issue is fixed.
@@ -30,6 +32,20 @@ rust_aconfig_library {
     name: "libaconfig_new_storage_flags_rust",
     crate_name: "aconfig_new_storage_flags",
     aconfig_declarations: "aconfig_new_storage_flags",
+    host_supported: true,
+    apex_available: [
+        "//apex_available:anyapex",
+        "//apex_available:platform",
+    ],
+    min_sdk_version: "34",
+}
+
+rust_aconfig_library {
+    name: "libaconfig_new_storage_flags_rust_test",
+    crate_name: "aconfig_new_storage_flags",
+    aconfig_declarations: "aconfig_new_storage_flags",
+    host_supported: true,
+    mode: "test",
     apex_available: [
         "//apex_available:anyapex",
         "//apex_available:platform",
