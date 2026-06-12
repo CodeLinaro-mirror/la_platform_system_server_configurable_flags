@@ -82,7 +82,7 @@ fn setup_logger(command: &Command) {
 
     match command {
         Command::EarlyPlatformInit => {
-            let klog = KernelLog::with_level(log::LevelFilter::Trace).unwrap_or_else(|e| {
+            let klog = KernelLog::with_level(log::LevelFilter::Info).unwrap_or_else(|e| {
                 handle_error_and_exit(
                     e,
                     "failed to create kernel logger",
@@ -96,14 +96,15 @@ fn setup_logger(command: &Command) {
                     ErrCode::KernelLoggerSetFail,
                 );
             });
-            log::set_max_level(log::LevelFilter::Trace);
+            log::set_max_level(log::LevelFilter::Info);
         }
         Command::StartSocket | Command::PlatformInit => {
             android_logger::init_once(
                 android_logger::Config::default()
                     .with_tag("aconfigd_system")
-                    .with_max_level(log::LevelFilter::Trace),
+                    .with_max_level(log::LevelFilter::Info),
             );
+            log::set_max_level(log::LevelFilter::Trace);
         }
     }
 }
