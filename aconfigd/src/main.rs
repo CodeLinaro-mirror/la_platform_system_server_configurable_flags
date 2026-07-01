@@ -204,11 +204,6 @@ fn main() {
     let cli = Cli::parse();
     setup_logger(&cli.command);
 
-    if !aconfig_new_storage_flags::enable_aconfig_storage_daemon() {
-        info!("aconfigd_system is disabled by feature flag, exiting.");
-        std::process::exit(0);
-    }
-
     info!("Starting aconfigd_system command: {:?}", &cli.command);
 
     match cli.command {
