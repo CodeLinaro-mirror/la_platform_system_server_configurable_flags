@@ -36,3 +36,8 @@ on post-fs
     mkdir /metadata/aconfig/maps 0775 root system
     mkdir /metadata/aconfig/boot 0775 root system
     exec_start system_aconfigd_platform_init
+
+on property:sys.boot_completed=1
+    rm /metadata/aconfig/flags/boot_count.pb
+
+
