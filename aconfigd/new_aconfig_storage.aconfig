@@ -92,3 +92,12 @@ flag {
         purpose: PURPOSE_BUGFIX
     }
 }
+
+flag {
+    name: "enable_boot_loop_detector"
+    namespace: "core_experiments_team_internal"
+    description: "Enable boot loop detector in system-aconfigd"
+    bug: "360205436"
+    is_fixed_read_only: true
+}
+
