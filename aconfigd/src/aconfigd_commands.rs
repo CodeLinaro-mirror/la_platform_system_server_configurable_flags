@@ -16,7 +16,7 @@
 
 use aconfigd_protos::ProtoStorageReturnMessage;
 use aconfigd_rust::aconfigd::Aconfigd;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use log::{debug, error, info};
 use rustutils::android::sockets;
 use std::io::{Read, Write};
@@ -42,11 +42,7 @@ pub fn start_socket() -> Result<()> {
 
     let listener = UnixListener::from(fd);
 
-    let storage_records = if aconfig_new_storage_flags::enable_aconfigd_from_mainline() {
-        PLATFORM_STORAGE_RECORDS
-    } else {
-        STORAGE_RECORDS
-    };
+    let storage_records = PLATFORM_STORAGE_RECORDS;
 
     let mut aconfigd = Aconfigd::new(Path::new(ACONFIGD_ROOT_DIR), Path::new(storage_records));
     aconfigd.initialize_from_storage_record()?;
@@ -77,16 +73,10 @@ pub fn mainline_init() -> Result<()> {
 
 /// initialize platform storage files
 pub fn platform_init() -> Result<()> {
-    let storage_records = if aconfig_new_storage_flags::enable_aconfigd_from_mainline() {
-        PLATFORM_STORAGE_RECORDS
-    } else {
-        STORAGE_RECORDS
-    };
+    let storage_records = PLATFORM_STORAGE_RECORDS;
 
     let mut aconfigd = Aconfigd::new(Path::new(ACONFIGD_ROOT_DIR), Path::new(storage_records));
-    if aconfig_new_storage_flags::detect_device_build_switch() {
-        aconfigd.check_for_flag_wipe()?;
-    }
+    aconfigd.check_for_flag_wipe()?;
     aconfigd.initialize_from_storage_record()?;
     Ok(aconfigd.initialize_platform_storage()?)
 }
